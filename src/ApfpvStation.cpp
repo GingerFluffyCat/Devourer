@@ -463,10 +463,20 @@ bool ApfpvStation::matchTcp(const std::vector<uint8_t>& pk, uint32_t& seq, uint8
 }
 
 bool ApfpvStation::tcpConnect(uint32_t dstIp, uint16_t dport, int timeoutMs) {
-    if (!_rx || !_dhcp || !_dhcp->lease().valid) return false;
-    _tcSrc = _dhcp->lease().ip; _tcDst = dstIp; _tcDport = dport;
-    _tcSport = 0xC351;                                   // ephemeral src port 50001
-    _tcSeq = 2000; _tcAck = 0; _tcOpen = false;
+    if (!_rx) return false;
+    // Our lease, or the static fallback the link streams on when DHCP failed (192.168.0.10).
+    _tcSrc = (_dhcp && _dhcp->lease().valid) ? _dhcp->lease().ip : 0xC0A8000Au;
+    _tcDst = dstIp; _tcDport = dport;
+    // Fresh source port + ISN per connection. A fixed 50001/2000 meant back-to-back requests
+    // reused the 4-tuple of one the VTX had just closed (it closes first -> its TIME_WAIT) with a
+    // LOWER sequence number, so the new SYN was ignored for ~60 s.
+    {
+        static std::atomic<uint32_t> conn{0};
+        const uint32_t salt = (uint32_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        _tcSport = (uint16_t)(49152 + ((salt + 7919u * ++conn) % 16000u));
+        _tcSeq   = (salt * 2654435761u) | 1u;
+    }
+    _tcAck = 0; _tcOpen = false;
     { std::lock_guard<std::mutex> lk(_ipQMtx); _ipQ.clear(); }
     _ipCapture.store(true);
     _rx->setIpSink([this](const uint8_t* p, size_t n){
@@ -554,6 +564,27 @@ void ApfpvStation::tcpClose() {
         _tcSeq += 1; _tcOpen = false;
     }
     _ipCapture.store(false);
+    // tcpConnect replaced the RX IP sink with its capture: give the VPN TUN its downlink back.
+    if (_rx) _rx->setIpSink(_ipSink);
+}
+
+// One short request/response over the link (VTX control: air_man_ap TCP 12355, the aalinkFPV
+// web API on :80). Connect, send, read until the peer closes or timeoutMs, close. Serialised:
+// the minimal TCP stack carries one connection at a time. Empty string = no answer.
+std::string ApfpvStation::tcpRequest(uint32_t dstIp, uint16_t dport, const std::string& data, int timeoutMs) {
+    std::lock_guard<std::mutex> lk(_tcReqMtx);
+    if (_state.load() != State::Streaming) return {};
+    using namespace std::chrono;
+    const auto t0 = steady_clock::now();
+    if (!tcpConnect(dstIp, dport, timeoutMs)) { tcpClose(); return {}; }
+    tcpSend(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+    std::string out;
+    while (steady_clock::now() - t0 < milliseconds(timeoutMs)) {
+        const int r = tcpPoll(out, 100);
+        if (r < 0) break;                       // peer closed (FIN/RST): response complete
+    }
+    tcpClose();
+    return out;
 }
 
 static uint16_t ipChecksum(const uint8_t* p, size_t n) {
@@ -648,12 +679,29 @@ void ApfpvStation::requestKeyframe(const char* why) {
 // reference chain; ask for a keyframe as soon as video flows again instead of waiting up to a
 // whole GOP. The first datagram after link-up does not count as a resume (_lastRtpMs is reset
 // to 0 there and the link-up path requests its own keyframe).
-void ApfpvStation::onRtpArrived() {
+void ApfpvStation::onRtpArrived(const uint8_t* b, size_t n) {
     const int64_t now  = nowMs();
     const int64_t prev = _lastRtpMs.exchange(now);
     if (prev != 0 && now - prev > _params.idrGapMs) {
         char why[48];
         std::snprintf(why, sizeof(why), "RTP resumed after %lld ms", (long long)(now - prev));
+        requestKeyframe(why);
+    }
+    // Lost VIDEO packets: an RTP sequence gap on the video payload types (96 = H.264, 97 = H.265;
+    // 98 = Opus audio has its own sequence and is ignored). The RX path delivers in order (A-MPDU
+    // reorder), so a forward gap is real loss. A backwards step (late/duplicate) is ignored, and so
+    // is a huge jump (a restarted encoder starts on an IDR anyway).
+    if (!_params.idrOnLoss || b == nullptr || n < 12 || (b[0] & 0xC0) != 0x80) return;
+    const uint8_t pt = b[1] & 0x7F;
+    if (pt != 96 && pt != 97) return;
+    const uint16_t seq  = (uint16_t)((b[2] << 8) | b[3]);
+    const int      last = _lastVideoSeq.exchange(seq);
+    if (last < 0) return;
+    const uint16_t d = (uint16_t)(seq - (uint16_t)last);
+    if (d > 1 && d < 3000) {
+        const uint32_t lostTotal = _lostVideoPkts.fetch_add(d - 1) + (d - 1);
+        char why[64];
+        std::snprintf(why, sizeof(why), "%u video packet(s) lost, %u since link-up", (unsigned)(d - 1), lostTotal);
         requestKeyframe(why);
     }
 }
@@ -1084,7 +1132,7 @@ bool ApfpvStation::runConnectChain() {
                               });
                               _lq->start("192.168.0.1", 12345); }
     // Tap the RTP path so a resume after a gap can ask the VTX for a keyframe (onRtpArrived).
-    OnRtpFn rtpTap = [this](const uint8_t* b, size_t n) { onRtpArrived(); if (_onRtp) _onRtp(b, n); };
+    OnRtpFn rtpTap = [this](const uint8_t* b, size_t n) { onRtpArrived(b, n); if (_onRtp) _onRtp(b, n); };
     _rx = std::make_unique<RxDeframe>(selfMac, bss, _wpa.get(), _lq.get(), rtpTap);
     _rx->setStation(this);
     { ApfpvDhcp* dh = _dhcp.get();
@@ -1449,6 +1497,8 @@ bool ApfpvStation::runConnectChain() {
     _deauth.store(false);
     _lastRxMs.store(nowMs());
     _lastRtpMs.store(0);          // the first RTP after link-up is not a "resume"; we ask below
+    _lastVideoSeq.store(-1);      // sequence tracking restarts with the new link
+    _lostVideoPkts.store(0);
     _reconnectScans = 0;          // next loss starts with known-channel listens again
     _pendingCh.store(0);          // any announced channel switch has now been followed
     set(State::Streaming);
@@ -1619,6 +1669,8 @@ bool ApfpvStation::connect(const Params& p) {
     // Off-switches for the two recovery behaviours (adb setprop on Android, env on host builds).
     if (std::getenv("DEVOURER_NO_IDR") != nullptr || apfpvProp("debug.pixelpilot.noidr"))
         _params.idrOnResume = false;
+    if (std::getenv("DEVOURER_NO_IDR_LOSS") != nullptr || apfpvProp("debug.pixelpilot.noidrloss"))
+        _params.idrOnLoss = false;
     if (std::getenv("DEVOURER_SLOW_REJOIN") != nullptr || apfpvProp("debug.pixelpilot.slowrejoin"))
         _params.maxBackoffMs = 5000;
     SCANLOG("recovery: keyframe-on-resume=%d (gap>%dms, min %dms apart), reconnect backoff cap=%dms",

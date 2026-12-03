@@ -9,6 +9,7 @@
 #include <jni.h>
 #include <libusb.h>
 #include <sys/un.h>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -460,6 +461,30 @@ JNIEXPORT jint JNICALL
 Java_com_openipc_wfbngrtl8812_ApfpvStaLink_nativeStaLeaseIp(JNIEnv*, jclass, jlong inst) {
     auto* ctx = reinterpret_cast<StaCtx*>(inst);
     return (ctx && ctx->station) ? (jint)ctx->station->leaseIp() : 0;
+}
+
+// One TCP request/response to the VTX over the dongle's own IP stack (no VPN TUN involved):
+// VTX control for the APFPV menu - air_man_ap (TCP 12355) and the aalinkFPV web API (:80).
+// Blocking; call from a worker thread. Returns the response bytes, or null on no answer.
+JNIEXPORT jbyteArray JNICALL
+Java_com_openipc_wfbngrtl8812_ApfpvStaLink_nativeStaTcpRequest(JNIEnv* env, jclass, jlong inst, jstring jip,
+                                                              jint port, jbyteArray jdata, jint timeoutMs) {
+    auto* ctx = reinterpret_cast<StaCtx*>(inst);
+    if (!ctx || !ctx->station || !jip || !jdata) return nullptr;
+    const char* ipc = env->GetStringUTFChars(jip, nullptr);
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    const bool ipOk = ipc && std::sscanf(ipc, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 && a < 256 && b < 256 && c < 256 && d < 256;
+    if (ipc) env->ReleaseStringUTFChars(jip, ipc);
+    if (!ipOk || port <= 0 || port > 65535) return nullptr;
+    const uint32_t ip = (a << 24) | (b << 16) | (c << 8) | d;
+    const jsize n = env->GetArrayLength(jdata);
+    std::string data((size_t)n, '\0');
+    if (n > 0) env->GetByteArrayRegion(jdata, 0, n, reinterpret_cast<jbyte*>(&data[0]));
+    const std::string resp = ctx->station->tcpRequest(ip, (uint16_t)port, data, (int)timeoutMs);
+    if (resp.empty()) return nullptr;
+    jbyteArray out = env->NewByteArray((jsize)resp.size());
+    if (out) env->SetByteArrayRegion(out, 0, (jsize)resp.size(), reinterpret_cast<const jbyte*>(resp.data()));
+    return out;
 }
 
 JNIEXPORT void JNICALL

@@ -75,7 +75,13 @@ public:
                     // DEVOURER_NO_IDR disables.
                     bool idrOnResume=true;
                     int  idrGapMs=300;
-                    int  idrMinIntervalMs=1000; };
+                    // Also ask on LOST video packets (RTP sequence gap, PT 96/97), like OpenIPC
+                    // alink (request_keyframe_interval_ms). A partial loss damages the reference
+                    // chain without any gap in arrival, so idrOnResume never fired and the picture
+                    // smeared until the next scheduled IDR - which is what kept the GOP short.
+                    // `debug.pixelpilot.noidrloss=1` / DEVOURER_NO_IDR_LOSS disables.
+                    bool idrOnLoss=true;
+                    int  idrMinIntervalMs=500; };
     ApfpvStation(void* rtlUsbAdapter, void* radioMgmt, OnRtpFn onRtp, OnStateFn onState);
     // Provide the RtlJaguarDevice so the station can register the RX callback
     // (RxDeframe) as the device packet processor — the receive path.
@@ -100,6 +106,9 @@ public:
     int  tcpPoll(std::string& out, int timeoutMs);   // >=0 = bytes appended; -1 = peer closed (FIN/RST)
     bool tcpSend(const uint8_t* data, size_t n);
     void tcpClose();
+    // One request/response (connect, send, read until the peer closes or timeout, close).
+    // Serialised; only while Streaming. Empty = no answer. For VTX control (air_man_ap, web API).
+    std::string tcpRequest(uint32_t dstIp, uint16_t dport, const std::string& data, int timeoutMs);
     uint32_t leaseIp() const;       // our DHCP IP (0 if none)
     uint32_t leaseServerIp() const; // DHCP server / gateway (the VTX analog)
 
@@ -154,8 +163,10 @@ private:
     bool runConnectChain();          // the gated arm->...->stream sequence
     void supervisorLoop();           // persistent reconnect watcher (the daemon)
     void requestKeyframe(const char* why);   // UDP token -> VTX aalink_idr5 (rate-limited)
-    void onRtpArrived();                     // RTP tap: request a keyframe when video resumes after a gap
+    void onRtpArrived(const uint8_t* b, size_t n);   // RTP tap: keyframe on resume after a gap / on lost video packets
     std::atomic<int64_t>  _lastRtpMs{0};     // last RTP datagram (0 = none since link-up)
+    std::atomic<int>      _lastVideoSeq{-1}; // last video RTP sequence number (-1 = none since link-up)
+    std::atomic<uint32_t> _lostVideoPkts{0}; // video RTP packets missing since link-up (diagnostics)
     std::atomic<int64_t>  _lastIdrMs{0};     // last keyframe request sent
     std::atomic<uint32_t> _idrSeq{0};        // makes each token unique (aalink_idr5 de-dups repeats)
     static int64_t nowMs() {
@@ -170,6 +181,7 @@ private:
     // active raw-TCP connection state (tcpConnect/tcpSend/tcpPoll/tcpClose)
     uint32_t _tcSrc=0,_tcDst=0; uint16_t _tcSport=0,_tcDport=0;
     uint32_t _tcSeq=0,_tcAck=0; bool _tcOpen=false;
+    std::mutex _tcReqMtx;   // tcpRequest: one connection at a time
     bool matchTcp(const std::vector<uint8_t>& pk, uint32_t& seq, uint8_t& flags,
                   const uint8_t*& payload, size_t& plen);
     std::function<void()> _gratArp;           // re-announce our IP<->MAC (keeps unicast RTP alive)
