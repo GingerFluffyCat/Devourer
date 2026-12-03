@@ -193,6 +193,17 @@ private:
     std::thread _rxThread;
     std::atomic<int>  _rxPhase{0};
     std::atomic<bool> _rxReady{false};
+    // Current discovery/arm target (the per-attempt StationMode, as void* to keep this header
+    // free of it) + its alive flag. The device's packet handler is installed ONCE, at the full
+    // chip bring-up, and looks the target up here per frame under _dispMu. That lets a reconnect
+    // keep the radio running and just swap the target: a full re-init (StartMonitorAsyncRx ->
+    // rtw_hal_init) on a chip that was streaming left the RF synth wedged (RF_CH=0xea on every
+    // channel) until the dongle was replugged. Cleared under the lock before the attempt's
+    // StationMode is destroyed, so the handler can never call into a dead one.
+    std::mutex _dispMu;
+    void* _dispSta = nullptr;
+    std::shared_ptr<std::atomic<bool>> _dispAlive;
+    bool _radioUp = false;   // chip brought up and not wedged -> reconnects reuse it (no re-init)
 
     // --- streaming RX decouple (the "MSP-forwarding freezes video" fix) --------------------
     // The USB read loop (rtl->Init) used to call RxDeframe::onPacket INLINE, so SW CCMP decrypt

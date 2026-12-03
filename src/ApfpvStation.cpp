@@ -122,6 +122,7 @@ void ApfpvStation::startBeaconCal(const std::string& ssid, int channel, int txIn
     auto* rtl = reinterpret_cast<RtlJaguarDevice*>(_rtl);
     auto* dev = reinterpret_cast<RtlUsbAdapter*>(_dev);
     try {
+        _radioUp = false;   // beacon-cal installs its own handler: next connect must re-init
         rtl->Init([](const Packet&){}, legalApfpvChannel(channel, 20));   // tune + bring up
         rtl->SetTxPower((uint8_t)std::max(0, std::min(63, txIndex)));
     } catch (...) { return; }
@@ -260,6 +261,7 @@ void ApfpvStation::startAp(const std::string& ssid, int channel, const std::stri
 
     try {
         SelectedChannel sc = legalApfpvChannel(channel, 20);
+        _radioUp = false;   // AP mode installs its own handler: next connect must re-init
         rtl->Init([](const Packet&){}, sc);          // device bring-up (firmware/PHY/channel)
         rtl->SetTxPower(40);
         rtl->StopAsyncRx();                           // then the PUMPED async RX (host event loop
@@ -369,6 +371,14 @@ void ApfpvStation::setIpSink(OnRtpFn fn) {
 // UPLINK general-IP: CCMP-encrypt + TX an arbitrary IPv4 datagram (SSH, any TCP/UDP) the
 // VpnService TUN read from the OS. Same encrypt+TX-desc path as DHCP/RTP uplink.
 bool ApfpvStation::sendIpPacket(const uint8_t* ip, size_t len) {
+    // Data uplink only on an established link. During a reconnect the previous link's keys stay
+    // "ready" until the new 4-way replaces them, and the LQ thread / app tunnel / keyframe
+    // requests kept sending CCMP data with them. hostapd answers a data frame from a station that
+    // is not (yet) authenticated+keyed with a deauth to us - right after it had just accepted our
+    // assoc - so every re-arm ended "arm result: 1 (Deauth)" in a ~1 s loop. A full chip re-init
+    // used to hide this (it could not transmit meanwhile); the kept-up radio can.
+    const State st = _state.load();
+    if (st != State::Streaming && st != State::Dhcp) return false;
     if (!_wpa || !_wpa->ready() || !ip || len < 20) return false;
     auto mpdu = _wpa->buildEncryptedData(ip, len);
     if (mpdu.empty()) return false;
@@ -684,6 +694,19 @@ bool ApfpvStation::runConnectChain() {
     // Wide-center arming only ever failed because the IQK wedged the synth; IQK is now disabled,
     // so we can (and must) match the AP's width here. DEVOURER_FORCE_20MHZ still forces 20 for A/B.
     sta.setConnectWidth(userBw);
+    // Make THIS attempt's StationMode the RX handler's discovery/arm target. The guard (declared
+    // after `sta`, so destroyed before it on every return path) unregisters it under _dispMu:
+    // a frame being handled holds the same lock, so the handler can never touch a dead `sta`.
+    {
+        auto alive = std::make_shared<std::atomic<bool>>(true);
+        sta._alivePtr = alive;
+        std::lock_guard<std::mutex> lk(_dispMu);
+        _dispSta = &sta; _dispAlive = alive;
+    }
+    struct DispGuard {
+        ApfpvStation* s;
+        ~DispGuard() { std::lock_guard<std::mutex> lk(s->_dispMu); s->_dispSta = nullptr; s->_dispAlive.reset(); }
+    } dispGuard{this};
     MacAddr self{}, bssid{};
     // NOTE: our MAC is read from REG_MACID AFTER the device is brought up (below).
     // Reading it before Init returned EFUSE-unloaded garbage (e.g. ea:ea:ea:...).
@@ -700,13 +723,31 @@ bool ApfpvStation::runConnectChain() {
     // on the hint channel so scanForSsid never hopped (it only ever heard ch40).
     // The connect thread now drives channel hops + arm while this thread feeds RX.
     // One dispatch routes by phase: discovery/arm -> StationMode; streaming -> RxDeframe.
-    if (_rtl) {
+    // RECONNECT WITHOUT RE-INIT. Once the chip has been brought up (and is not wedged), a
+    // reconnect keeps it running: the RX handler installed at bring-up stays, we only drop back
+    // to the discovery phase and let the normal scan -> 20 MHz pre-arm retune -> arm path run on
+    // the live radio. Measured 2026-12-03: the full re-init below, run on a chip that had been
+    // streaming at 40 MHz, came back with RF_CH=0xea on EVERY channel (scan found nothing, USB
+    // reset did not help) - recovery after a VTX reboot was impossible without replugging the
+    // dongle. `debug.pixelpilot.fullreinit=1` / DEVOURER_FULL_REINIT restores the old behaviour.
+    bool softReconnect = _rtl && _radioUp && !std::getenv("DEVOURER_FULL_REINIT") &&
+                         !apfpvProp("debug.pixelpilot.fullreinit");
+    if (softReconnect && rm.rf_wedged()) {
+        SCANLOG("reconnect: RF reads wedged (RF_CH=0xea) -> full chip re-init");
+        softReconnect = false;
+    }
+    if (softReconnect) {
+        stopRxConsumer();               // drop the dead link's queued frames; restarted at Streaming
+        if (_lq) _lq->stop();           // no LQ uplink until the new link is up (restarted below)
+        _rxPhase.store(0); _rxReady.store(true);
+        SCANLOG("reconnect: radio kept up (no chip re-init), RF_CH ok");
+        try { reinterpret_cast<RtlJaguarDevice*>(_rtl)->SetTxPower(40); } catch (...) {}
+    }
+    if (_rtl && !softReconnect) {
         auto* rtl = reinterpret_cast<RtlJaguarDevice*>(_rtl);
-        // shared_ptr<atomic> survives sta destruction; dispatch checks before calling
-        auto alive = std::make_shared<std::atomic<bool>>(true);
-        sta._alivePtr = alive;
-        StationMode* sp = &sta;
-        auto dispatch = [sp, this, alive](const Packet& pkt){
+        // Installed once per bring-up and reused across soft reconnects, so it must NOT capture
+        // this attempt's StationMode: it looks up the current target (_dispSta) per frame.
+        auto dispatch = [this](const Packet& pkt){
             _rxReady.store(true);
             if (_rxPhase.load() == 1) {
                 // STREAMING/handshake path: routes to RxDeframe via _rx (owned by ApfpvStation,
@@ -722,9 +763,12 @@ bool ApfpvStation::runConnectChain() {
                 // the URB ring never drains -> no link backpressure -> no VTX freeze. See RxQItem.
                 enqueueRxFrame(pkt); return;
             }
-            // DISCOVERY/ARM path below calls into `sp` (the StationMode). Guard it: if `sta`
-            // was destroyed, sp is dangling — TOCTOU-safe via the shared `alive` flag.
-            if (!alive->load()) return;
+            // DISCOVERY/ARM path below calls into the current attempt's StationMode. Hold
+            // _dispMu for the whole body: runConnectChain unregisters the target under the same
+            // lock before destroying it, so `sp` cannot dangle mid-call.
+            std::lock_guard<std::mutex> dlk(_dispMu);
+            StationMode* sp = static_cast<StationMode*>(_dispSta);
+            if (!sp || !_dispAlive || !_dispAlive->load()) return;
             size_t n = pkt.Data.size();
             if (n < 24 || n > 4096) return;
             // Copy the frame off the RX span before parsing: pkt.Data points into the
@@ -870,6 +914,8 @@ bool ApfpvStation::runConnectChain() {
         // clamp via nativeStaSetTxPower; 40 here is the txdemo working value.)
         try { rtl->SetTxPower(40); SCANLOG("station TX power set to idx 40"); }
         catch (...) { SCANLOG("station SetTxPower threw"); }
+        _radioUp = !rm.rf_wedged();     // later reconnects reuse this radio instead of re-initialising
+        SCANLOG("bring-up done: radioUp=%d", (int)_radioUp);
     }
 
     // Our MAC, read NOW that the device is up (REG_MACID populated from EFUSE).
@@ -1804,6 +1850,7 @@ void ApfpvStation::disconnect() {
     if (_rtl) {
         reinterpret_cast<RtlJaguarDevice*>(_rtl)->should_stop = true;
         reinterpret_cast<RtlJaguarDevice*>(_rtl)->StopAsyncRx();
+        _radioUp = false;   // RX stopped: the next connect() does a full bring-up
     }
     safeJoin(_rxThread);
     set(State::Idle);
@@ -1863,7 +1910,7 @@ void ApfpvStation::scanAll(int perChannelMs, bool includeDfs, const OnApFn& onAp
         // hiccup — catch per-channel so a single failure doesn't abort the app;
         // skip the bad channel and keep sweeping.
         try {
-            if (!inited) { rtl->Init(collector, sc); inited = true; }     // bring-up + monitor RX
+            if (!inited) { _radioUp = false; rtl->Init(collector, sc); inited = true; }     // bring-up + monitor RX (own handler)
             else { rm.set_channel_bwmode((uint8_t)ch, 0, CHANNEL_WIDTH_20); } // actually retunes
         } catch (...) { continue; }
         std::this_thread::sleep_for(std::chrono::milliseconds(perChannelMs));
