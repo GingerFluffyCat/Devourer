@@ -61,7 +61,21 @@ public:
                                                    // flapping (audio blips, video keyframe never lands)
                     int  reconnectBackoffMs=0;     // immediate (wpa_supplicant-like)
                     int  scanIntervalMs=5000;      // wpa_supplicant default scan_interval
-                    int  maxBackoffMs=5000; };
+                    // Cap on the doubling wait between reconnect attempts. Was 5000: during a VTX
+                    // reboot (~40-60 s off air) every attempt fails, the wait climbs to the cap, and
+                    // the station noticed the AP was back up to 5 s late. A failed attempt on the
+                    // known channel is cheap, so cap at 1 s. `debug.pixelpilot.slowrejoin=1` /
+                    // DEVOURER_SLOW_REJOIN restores 5000.
+                    int  maxBackoffMs=1000;
+                    // Ask the VTX for a keyframe (greg's aalink_idr5, UDP 11223 -> majestic
+                    // /request/idr) when video can flow again: at link-up and when RTP resumes
+                    // after a gap > idrGapMs. Without it the decoder shows a broken/frozen picture
+                    // until the next scheduled IDR (up to one GOP, ~1 s). Rate-limited, because
+                    // every IDR is a slightly blocky frame. `debug.pixelpilot.noidr=1` /
+                    // DEVOURER_NO_IDR disables.
+                    bool idrOnResume=true;
+                    int  idrGapMs=300;
+                    int  idrMinIntervalMs=1000; };
     ApfpvStation(void* rtlUsbAdapter, void* radioMgmt, OnRtpFn onRtp, OnStateFn onState);
     // Provide the RtlJaguarDevice so the station can register the RX callback
     // (RxDeframe) as the device packet processor — the receive path.
@@ -133,6 +147,11 @@ private:
     void set(State s);
     bool runConnectChain();          // the gated arm->...->stream sequence
     void supervisorLoop();           // persistent reconnect watcher (the daemon)
+    void requestKeyframe(const char* why);   // UDP token -> VTX aalink_idr5 (rate-limited)
+    void onRtpArrived();                     // RTP tap: request a keyframe when video resumes after a gap
+    std::atomic<int64_t>  _lastRtpMs{0};     // last RTP datagram (0 = none since link-up)
+    std::atomic<int64_t>  _lastIdrMs{0};     // last keyframe request sent
+    std::atomic<uint32_t> _idrSeq{0};        // makes each token unique (aalink_idr5 de-dups repeats)
     static int64_t nowMs() {
         using namespace std::chrono;
         return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();

@@ -613,6 +613,41 @@ static std::vector<uint8_t> buildUdp(uint32_t srcIp, uint32_t dstIp, uint16_t sp
     return p;
 }
 
+// Ask the VTX for a keyframe: one UDP token to greg's aalink_idr5 (192.168.0.1:11223), which
+// GETs majestic's /request/idr locally and ACKs "ACK:<token>" (ignored here). Each token is
+// unique so aalink_idr5's 2 s de-dup never swallows a genuine new request. Rate-limited to
+// idrMinIntervalMs: every IDR is a slightly blocky frame on this encoder config, so a burst of
+// requests would trade one broken picture for several ugly ones.
+void ApfpvStation::requestKeyframe(const char* why) {
+    if (!_params.idrOnResume) return;
+    if (_state.load() != State::Streaming) return;           // needs keys + an IP to send from
+    const int64_t now = nowMs();
+    int64_t last = _lastIdrMs.load();
+    if (last != 0 && now - last < _params.idrMinIntervalMs) return;
+    if (!_lastIdrMs.compare_exchange_strong(last, now)) return;   // another thread just sent one
+    char tok[32];
+    const int n = std::snprintf(tok, sizeof(tok), "PPIDR%u", (unsigned)(++_idrSeq));
+    const uint32_t src = (_dhcp && _dhcp->lease().valid) ? _dhcp->lease().ip : 0xC0A8000Au;  // 192.168.0.10
+    auto pkt = buildUdp(src, 0xC0A80001u /*192.168.0.1*/, 0xC352, 11223,
+                        reinterpret_cast<const uint8_t*>(tok), (size_t)n);
+    const bool ok = sendIpPacket(pkt.data(), pkt.size());
+    SCANLOG("keyframe request %s (%s) -> 192.168.0.1:11223 ok=%d", tok, why, (int)ok);
+}
+
+// RTP tap (RX consumer thread): a gap in RTP longer than idrGapMs means the decoder lost its
+// reference chain; ask for a keyframe as soon as video flows again instead of waiting up to a
+// whole GOP. The first datagram after link-up does not count as a resume (_lastRtpMs is reset
+// to 0 there and the link-up path requests its own keyframe).
+void ApfpvStation::onRtpArrived() {
+    const int64_t now  = nowMs();
+    const int64_t prev = _lastRtpMs.exchange(now);
+    if (prev != 0 && now - prev > _params.idrGapMs) {
+        char why[48];
+        std::snprintf(why, sizeof(why), "RTP resumed after %lld ms", (long long)(now - prev));
+        requestKeyframe(why);
+    }
+}
+
 // The gated establishment chain (arm -> auth -> assoc -> WPA2 -> DHCP -> stream).
 // Returns true only on a held, streaming link. Used for both initial connect
 // AND each supervisor reconnect attempt.
@@ -989,7 +1024,9 @@ bool ApfpvStation::runConnectChain() {
                                                    n, b, src, (int)ok);
                               });
                               _lq->start("192.168.0.1", 12345); }
-    _rx = std::make_unique<RxDeframe>(selfMac, bss, _wpa.get(), _lq.get(), _onRtp);
+    // Tap the RTP path so a resume after a gap can ask the VTX for a keyframe (onRtpArrived).
+    OnRtpFn rtpTap = [this](const uint8_t* b, size_t n) { onRtpArrived(); if (_onRtp) _onRtp(b, n); };
+    _rx = std::make_unique<RxDeframe>(selfMac, bss, _wpa.get(), _lq.get(), rtpTap);
     _rx->setStation(this);
     { ApfpvDhcp* dh = _dhcp.get();
       _rx->setDhcpSink([dh](const uint8_t* b, size_t n){ dh->onBootpReply(b, n); }); }
@@ -1352,7 +1389,13 @@ bool ApfpvStation::runConnectChain() {
     // + HW Block-Ack per-TID (H2C_BA_CTRL). USB agg now matches kernel values.
     _deauth.store(false);
     _lastRxMs.store(nowMs());
+    _lastRtpMs.store(0);          // the first RTP after link-up is not a "resume"; we ask below
     set(State::Streaming);
+    // Video can flow again: ask for a keyframe now rather than waiting up to a GOP. After a VTX
+    // reboot majestic may not be up yet (the request is then a harmless no-op, and a fresh
+    // majestic starts on an IDR anyway); after an association-only loss it is what gets the
+    // picture back immediately.
+    requestKeyframe("link up");
     // Streaming: make station TX fire-and-forget. The per-TX REG_TXPKT_EMPTY drain poll
     // in sendStationFrameSync is a connect-time diagnostic (~6ms/call); during streaming
     // the LQ-feedback loop hits it ~90-100x/s (~560ms/s of blocking) -> RX starves ->
@@ -1512,6 +1555,13 @@ void ApfpvStation::handleAddbaRequest(const uint8_t* frame, size_t len) {
 
 bool ApfpvStation::connect(const Params& p) {
     _params = p;
+    // Off-switches for the two recovery behaviours (adb setprop on Android, env on host builds).
+    if (std::getenv("DEVOURER_NO_IDR") != nullptr || apfpvProp("debug.pixelpilot.noidr"))
+        _params.idrOnResume = false;
+    if (std::getenv("DEVOURER_SLOW_REJOIN") != nullptr || apfpvProp("debug.pixelpilot.slowrejoin"))
+        _params.maxBackoffMs = 5000;
+    SCANLOG("recovery: keyframe-on-resume=%d (gap>%dms, min %dms apart), reconnect backoff cap=%dms",
+            (int)_params.idrOnResume, _params.idrGapMs, _params.idrMinIntervalMs, _params.maxBackoffMs);
     bool ok = runConnectChain();
     // Start the persistent reconnect supervisor (the daemon), even if the first
     // attempt failed — it will keep trying, exactly like wpa_supplicant -B.

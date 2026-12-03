@@ -82,8 +82,42 @@ void RxDeframe::onPacket(const Packet& pkt) {
         if (gapMs > 12)
             __android_log_print(ANDROID_LOG_WARN, "rx-gap", "#%d RX gap %ldms (>12ms = RX blind this long)", ++gapN, gapMs);
     }
-    if (_station) _station->notifyRxAlive();   // any RX = link alive (supervisor)
-    if (_lq) {
+    // Only frames TRANSMITTED BY OUR AP (addr2 == BSSID; data, beacons and mgmt all carry it) say
+    // anything about OUR link. This used to run for ANY received frame: on a channel shared with
+    // neighbouring networks the loss timer never expired, so after a VTX reboot the station sat in
+    // "Streaming" forever with no video (measured 2026-12-03: frozen 75 s+ until the app was
+    // closed). The same frames fed the LQ we report to aalink (it picks the video MCS from that)
+    // and the DIG gain loop - with neighbours' RSSI.
+    const bool fromBss = pkt.Data.size() >= 16 &&
+                         std::memcmp(pkt.Data.data() + 10, _bssid.data(), 6) == 0;
+    if (!fromBss) {
+        // Still let a deauth/disassoc reach the a1/a2 check below (it does its own matching);
+        // everything else from a foreign transmitter is not our link.
+        if (pkt.Data.size() < 24) return;
+        const uint16_t fc0 = pkt.Data[0] | (pkt.Data[1] << 8);
+        if (!(((fc0 >> 2) & 0x3) == 0x0 && (((fc0 >> 4) & 0xF) == 0xC || ((fc0 >> 4) & 0xF) == 0xA)))
+            return;
+    }
+    if (fromBss && _station) _station->notifyRxAlive();   // OUR AP is still there (supervisor)
+    // AP restart detection: a beacon's TSF (8 bytes after the 24-byte header) counts up from
+    // the AP's boot. If it jumps BACKWARDS by more than a second, the VTX restarted and has
+    // forgotten our association - rejoin now instead of waiting for the loss timer (a quick
+    // hostapd/VTX restart can be back on air in under rxTimeoutMs).
+    if (fromBss && _station && pkt.Data.size() >= 32) {
+        const uint16_t fcb = pkt.Data[0] | (pkt.Data[1] << 8);
+        if (((fcb >> 2) & 0x3) == 0x0 && ((fcb >> 4) & 0xF) == 0x8) {   // mgmt / beacon
+            uint64_t tsf = 0;
+            for (int i = 7; i >= 0; --i) tsf = (tsf << 8) | pkt.Data[24 + i];
+            if (_lastBeaconTsf != 0 && tsf + 1000000ull < _lastBeaconTsf) {
+                __android_log_print(ANDROID_LOG_WARN, "apfpv-scan",
+                    "AP restart detected: beacon TSF went back %llu -> %llu us; rejoining",
+                    (unsigned long long)_lastBeaconTsf, (unsigned long long)tsf);
+                _station->notifyDeauth();
+            }
+            _lastBeaconTsf = tsf;
+        }
+    }
+    if (fromBss && _lq) {
         // aalink with MCS_SOURCE=lowest picks the WORST of rssi_a/rssi_b. On a single-stream
         // downlink (the VTX transmits 1 spatial stream) the unused RX chain reads a floor gain
         // (rssi[1] ~ gain 0 -> toDbm -100 -> rssiPct 0%), which drags "lowest" to MCS 0 and the
@@ -99,7 +133,7 @@ void RxDeframe::onPacket(const Packet& pkt) {
     // Feed live RX RSSI to DIG so it uses phydm *connected-mode* boundaries
     // (IGI floor tracks RSSI ~0x37 @ -45 dBm) instead of monitor coverage
     // bounds (capped 0x2a → over-gained → FA storm → AP rate-caps us).
-    PhydmWatchdog::SetLinkRssi(toDbm(pkt.RxAtrib.rssi[0]));
+    if (fromBss) PhydmWatchdog::SetLinkRssi(toDbm(pkt.RxAtrib.rssi[0]));
 
     const uint8_t* f = pkt.Data.data();
     size_t len = pkt.Data.size();

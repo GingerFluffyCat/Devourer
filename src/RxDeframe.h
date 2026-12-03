@@ -32,6 +32,7 @@ public:
 private:
     static int toDbm(uint8_t r);
     Mac _self, _bssid; Wpa2Supplicant* _wpa; LqFeedback* _lq; OnRtpFn _onRtp;
+    uint64_t _lastBeaconTsf = 0;   // our AP's last beacon TSF; a backwards jump = AP restarted (RX consumer thread only)
     OnDhcpFn _onDhcp; OnIpFn _onIp;
     uint32_t _ourIp = 0;
     std::function<void(const std::vector<uint8_t>&)> _arpSend;
