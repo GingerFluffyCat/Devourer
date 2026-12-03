@@ -115,6 +115,20 @@ void RxDeframe::onPacket(const Packet& pkt) {
                 _station->notifyDeauth();
             }
             _lastBeaconTsf = tsf;
+            // Channel Switch Announcement: the VTX (air_man_ap -> hostapd chan_switch) is about to
+            // move. IEs start after timestamp(8)+interval(2)+capab(2). CSA = id 37 {mode, newCh,
+            // count}; Extended CSA = id 60 {mode, opClass, newCh, count}. Follow it when the switch
+            // is imminent (count <= 2) instead of losing the link and rediscovering the AP.
+            const size_t n = pkt.Data.size();
+            for (size_t p = 36; p + 2 <= n; ) {
+                const uint8_t id = pkt.Data[p], l = pkt.Data[p + 1];
+                if (p + 2 + l > n) break;
+                int newCh = 0, count = -1;
+                if (id == 37 && l >= 3) { newCh = pkt.Data[p + 3]; count = pkt.Data[p + 4]; }
+                if (id == 60 && l >= 4) { newCh = pkt.Data[p + 4]; count = pkt.Data[p + 5]; }
+                if (newCh > 0 && count >= 0 && count <= 2) { _station->notifyChannelSwitch(newCh); break; }
+                p += 2 + l;
+            }
         }
     }
     if (fromBss && _lq) {

@@ -15,6 +15,7 @@ extern "C" {
 #include <list>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector> // Added for std::vector
 
 const u8 wfb_tx_port = 160;
@@ -55,6 +56,27 @@ class WfbngLink {
     bool stbc_enabled{true};
 
     std::map<int, std::shared_ptr<RtlJaguarDevice>> rtl_devices;
+
+    // Stop requests per fd (port of upstream PixelPilot #116). stop() can arrive before run()
+    // has created the device - a replug / hub re-enumeration tears the link down while it is
+    // still coming up. That used to hit a deliberate CRASH() (process killed = blind mid-flight);
+    // now stop() records the request and run() honours it at the points where the device's own
+    // should_stop flag does not exist yet.
+    std::mutex    stop_requested_mutex;
+    std::set<int> stop_requested_fds;
+    void note_stop_requested(int fd) {
+        std::lock_guard<std::mutex> lock(stop_requested_mutex);
+        stop_requested_fds.insert(fd);
+    }
+    // Cleared at the start of run(): fd numbers are reused, so an old request must not abort a new session.
+    void clear_stop_request(int fd) {
+        std::lock_guard<std::mutex> lock(stop_requested_mutex);
+        stop_requested_fds.erase(fd);
+    }
+    bool stop_requested(int fd) {
+        std::lock_guard<std::mutex> lock(stop_requested_mutex);
+        return stop_requested_fds.count(fd) > 0;
+    }
     std::unique_ptr<std::thread> link_quality_thread{nullptr};
     bool should_clear_stats{false};
     FecChangeController fec;

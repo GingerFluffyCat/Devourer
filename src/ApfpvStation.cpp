@@ -662,6 +662,12 @@ void ApfpvStation::onRtpArrived() {
 // Returns true only on a held, streaming link. Used for both initial connect
 // AND each supervisor reconnect attempt.
 bool ApfpvStation::runConnectChain() {
+    // Our AP announced a channel switch (CSA): rejoin on the announced channel. Kept set until
+    // Streaming so the old channel's remaining CSA beacons don't re-trigger the switch.
+    if (const int pc = _pendingCh.load(); pc > 0 && pc != _params.channel) {
+        SCANLOG("channel switch announced by the AP: ch%d -> ch%d", _params.channel, pc);
+        _params.channel = pc;
+    }
     _pendingAddbaTids = 0;  // fresh ADDBA debounce per connection
     _raCfgSent.store(false); // re-send MACID_CFG once on this (re)connection
     auto& dev = *reinterpret_cast<RtlUsbAdapter*>(_dev);
@@ -944,7 +950,14 @@ bool ApfpvStation::runConnectChain() {
         // Sweep beacons for the SSID -> BSSID + channel + negotiated RSN (now works:
         // the RX thread feeds frames while this thread hops channels).
         rm.setScanMode(true);   // suppress IQK during the hop (band-cross IQK wedges the RF -> found=0)
-        ap = sta.scanForSsid(_params.ssid.c_str(), _params.channel, /*ms*/300);
+        // Reconnect fast path: we know the AP's channel, so listen there alone (~12 beacon
+        // intervals) instead of the 17-channel sweep (~8 s when the AP is not up yet, which is
+        // also how late we noticed it coming back). Every 6th attempt still sweeps, in case the
+        // VTX moved channel while we were away.
+        const bool quickScan = softReconnect && _params.channel > 0 && (++_reconnectScans % 6) != 0;
+        ap = quickScan ? sta.scanForSsid(_params.ssid.c_str(), _params.channel, /*ms*/1200, /*hintOnly*/true)
+                       : sta.scanForSsid(_params.ssid.c_str(), _params.channel, /*ms*/300);
+        if (softReconnect) SCANLOG("reconnect scan #%d: %s", _reconnectScans, quickScan ? "known channel only" : "full sweep");
         rm.setScanMode(false);  // arm channel gets a clean, settled IQK below
         SCANLOG("scan: \"%s\" found=%d ch=%d", _params.ssid.c_str(), ap.found?1:0, ap.channel);
         if (!ap.found) { set(State::FailNoAp); return false; }
@@ -1436,6 +1449,8 @@ bool ApfpvStation::runConnectChain() {
     _deauth.store(false);
     _lastRxMs.store(nowMs());
     _lastRtpMs.store(0);          // the first RTP after link-up is not a "resume"; we ask below
+    _reconnectScans = 0;          // next loss starts with known-channel listens again
+    _pendingCh.store(0);          // any announced channel switch has now been followed
     set(State::Streaming);
     // Video can flow again: ask for a keyframe now rather than waiting up to a GOP. After a VTX
     // reboot majestic may not be up yet (the request is then a harmless no-op, and a fresh

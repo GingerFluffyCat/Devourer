@@ -33,12 +33,6 @@
 #undef TAG
 #define TAG "pixelpilot"
 
-#define CRASH()                                                                                                        \
-    do {                                                                                                               \
-        int *i = 0;                                                                                                    \
-        *i = 42;                                                                                                       \
-    } while (0)
-
 std::string generate_random_string(size_t length) {
     const std::string characters = "abcdefghijklmnopqrstuvwxyz";
     std::random_device rd;
@@ -91,6 +85,7 @@ void WfbngLink::initAgg() {
 int WfbngLink::run(JNIEnv *env, jobject context, jint wifiChannel, jint bw, jint fd) {
     int r;
     libusb_context *ctx = NULL;
+    clear_stop_request(fd);
     txFrame = std::make_shared<TxFrame>();
 
     r = libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
@@ -124,6 +119,14 @@ int WfbngLink::run(JNIEnv *env, jobject context, jint wifiChannel, jint bw, jint
     if (!rtl_devices.at(fd)) {
         libusb_exit(ctx);
         __android_log_print(ANDROID_LOG_ERROR, TAG, "CreateRtlDevice error");
+        return -1;
+    }
+    if (stop_requested(fd)) {
+        // stop() landed while we were opening the device: don't bring the chip up for nobody.
+        __android_log_print(ANDROID_LOG_WARN, TAG, "stop requested for fd=%d before bring-up, aborting", fd);
+        rtl_devices.erase(fd);
+        libusb_release_interface(dev_handle, 0);
+        libusb_exit(ctx);
         return -1;
     }
 
@@ -289,9 +292,13 @@ int WfbngLink::run(JNIEnv *env, jobject context, jint wifiChannel, jint bw, jint
 }
 
 void WfbngLink::stop(JNIEnv *env, jobject context, jint fd) {
+    // Recorded first, whether or not the device exists yet: run() may not have created it.
+    note_stop_requested(fd);
     if (rtl_devices.find(fd) == rtl_devices.end()) {
-        __android_log_print(ANDROID_LOG_ERROR, TAG, "rtl_devices.find(%d) == rtl_devices.end()", fd);
-        CRASH();
+        // The adapter was already gone (unplugged, hub re-enumerated it) or not up yet. Nothing
+        // to stop - this used to CRASH() the whole app on purpose.
+        __android_log_print(ANDROID_LOG_WARN, TAG, "stop: no rtl device for fd=%d (already gone / not up yet)", fd);
+        stop_adaptive_link();
         return;
     }
     auto dev = rtl_devices.at(fd).get();

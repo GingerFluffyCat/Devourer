@@ -140,6 +140,12 @@ public:
     void notifyRxAlive() { _lastRxMs.store(nowMs()); }
     // RX path calls this if a deauth/disassoc is seen (immediate loss).
     void notifyDeauth()  { _deauth.store(true); }
+    // RX path: our AP announced a channel switch (CSA/ECSA in its beacon). Rejoin on the new
+    // channel now; the reconnect's known-channel scan then finds it in one listen.
+    void notifyChannelSwitch(int newCh) {
+        if (newCh <= 0 || _pendingCh.exchange(newCh) == newCh) return;   // once per announcement
+        _deauth.store(true);
+    }
     // Handle ADDBA Request from the AP: send ADDBA Response (accept TID 0, immediate BA).
     // Called from RxDeframe when a Block-Ack action frame arrives. Enables A-MPDU RX.
     void handleAddbaRequest(const uint8_t* frame, size_t len);
@@ -204,6 +210,8 @@ private:
     void* _dispSta = nullptr;
     std::shared_ptr<std::atomic<bool>> _dispAlive;
     bool _radioUp = false;   // chip brought up and not wedged -> reconnects reuse it (no re-init)
+    int  _reconnectScans = 0;   // reconnect scans since the last Streaming (every 6th = full sweep)
+    std::atomic<int> _pendingCh{0};   // channel from a CSA, applied at the next connect attempt
 
     // --- streaming RX decouple (the "MSP-forwarding freezes video" fix) --------------------
     // The USB read loop (rtl->Init) used to call RxDeframe::onPacket INLINE, so SW CCMP decrypt
